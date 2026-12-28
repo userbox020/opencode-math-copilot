@@ -2,16 +2,83 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { findExecutable, REBUILD } from "./paths.js";
+import { findExecutable, REBUILD, slash } from "./paths.js";
 import { sympyVersion } from "./compute.js";
 import { pdfCacheDirectory } from "./pdf.js";
 import { getPdfIndex, PDF_INDEX_FILE, PDF_INDEX_BUILD } from "./pdf-index.js";
 import { clip } from "./format.js";
 
 const data = fileURLToPath(new URL("../data/", import.meta.url));
-function fileInfo(filename) {
-  try { const stat = fs.statSync(filename); return `${stat.size} bytes; modified ${stat.mtime.toISOString()}`; }
-  catch { return "missing or inaccessible"; }
+const leanRebuild = "Rebuild with `node .opencode/plugins/math-toolkit/scripts/build-lean-index.mjs` from the workspace root, then reload the plugin.";
+const pdfRebuild = `Run \`${PDF_INDEX_BUILD}\` from the workspace root, then reload the plugin.`;
+
+function fileStat(filename) {
+  try { const stat = fs.statSync(filename); return stat.isFile() ? stat : null; }
+  catch { return null; }
+}
+
+function fileInfo(stat) {
+  return stat ? `${stat.size} bytes; modified ${stat.mtime.toISOString()}` : "missing or inaccessible";
+}
+
+function pdfCoverage(manuscripts, documents) {
+  if (!Array.isArray(manuscripts) || !Array.isArray(documents)) return null;
+  // Never infer missing paths from a truncated document set.
+  if (manuscripts.length > 10000 || documents.length > 10000) return { skipped: true };
+  const paths = (rows, key) => new Set(rows.flatMap(row => {
+    const value = row?.[key];
+    return typeof value === "string" && value.trim() ? [slash(value).replace(/^\.\//, "")] : [];
+  }));
+  const expected = paths(manuscripts, "pdf");
+  if (!expected.size) return null;
+  const indexed = paths(documents, "path");
+  let missing = 0;
+  for (const pdf of expected) if (!indexed.has(pdf)) missing++;
+  return { missing, total: expected.size };
+}
+
+export function indexDiagnostics(mathRoot, loaded, pdf, directory = data) {
+  const manuscript = fileStat(path.join(directory, "math-index.json"));
+  const lean = fileStat(path.join(directory, "lean-index.json.gz"));
+  const excerpts = fileStat(path.join(directory, path.basename(PDF_INDEX_FILE)));
+  const lines = [
+    `- Manuscript index: ${fileInfo(manuscript)}`,
+    loaded?.index ? `- Manuscript counts: ${JSON.stringify(loaded.index.counts)}` : `- ${loaded?.error || REBUILD}`,
+    `- Lean declaration index: ${fileInfo(lean)} (not decompressed)`,
+    `- PDF excerpt index: ${fileInfo(excerpts)}`,
+  ];
+  if (pdf) {
+    const age = Date.now() - Date.parse(pdf.generatedAt);
+    lines.push(`- PDF excerpts: version ${pdf.version}; ${JSON.stringify(pdf.counts)}; generated ${pdf.generatedAt}; age ${Number.isFinite(age) ? Math.max(0, Math.floor(age / 86400000)) + " days" : "unknown"}`);
+  } else lines.push(`- PDF excerpts unavailable; ${pdfRebuild}`);
+
+  const contents = "CONTENTS.md", formalization = "lean/formalization.yaml";
+  const landmarks = [contents, formalization].map(name => ({ name, stat: fileStat(path.join(mathRoot, name)) }));
+  lines.push("- Index freshness: timestamps and PDF path coverage are heuristics, not proof of freshness.");
+  const absent = landmarks.filter(item => !item.stat).map(item => item.name);
+  if (absent.length) lines.push(`- Timestamp checks skipped for missing or inaccessible landmarks: ${absent.join(", ")}.`);
+  function check(label, stat, generatedAt, sources, rebuild, reason) {
+    if (!stat?.size) {
+      lines.push(`- ${label} missing, empty or inaccessible. ${rebuild}`);
+      return;
+    }
+    const generated = Date.parse(generatedAt);
+    const timestamp = Number.isFinite(generated) ? generated : stat.mtimeMs;
+    const newer = sources.filter(item => item.stat?.mtimeMs > timestamp).map(item => item.name);
+    const reasons = newer.length ? [`older than ${newer.join(", ")}`] : [];
+    if (reason) reasons.push(reason);
+    if (reasons.length) lines.push(`- Warning: ${label} potentially stale: ${reasons.join("; ")}. ${rebuild}`);
+  }
+  if (loaded?.index) check("Manuscript index", manuscript, loaded.index.generatedAt, landmarks, REBUILD);
+  check("Lean declaration index", lean, undefined, landmarks, leanRebuild);
+  if (pdf) {
+    const coverage = pdfCoverage(loaded?.index?.manuscripts, pdf.documents);
+    if (coverage?.skipped) lines.push("- PDF path coverage skipped: more than 10000 entries.");
+    else if (coverage) lines.push(`- PDF path coverage: ${coverage.total - coverage.missing}/${coverage.total} unique manuscript PDFs.`);
+    const gap = coverage?.missing ? `missing ${coverage.missing} manuscript PDF path(s) from the loaded excerpts (extraction may have skipped files)` : null;
+    check("PDF excerpt index", excerpts, pdf.generatedAt, [landmarks[0]], pdfRebuild, gap);
+  }
+  return lines;
 }
 
 function cacheInfo() {
@@ -53,18 +120,12 @@ export function doctor(roots, getIndex) {
     `- Corpus clone path: ${roots.math}`,
     `- Math root: ${directoryExists(roots.math) ? "present" : "missing; clone openai/math into math/"}`,
     `- lean/: ${directoryExists(path.join(roots.math, "lean")) ? "present" : "missing; restore the corpus lean/ directory"}`,
-    `- Manuscript index: ${fileInfo(path.join(data, "math-index.json"))}`,
   ];
   const loaded = getIndex();
-  lines.push(loaded.index ? `- Manuscript counts: ${JSON.stringify(loaded.index.counts)}` : `- ${loaded.error || REBUILD}`);
-  lines.push(`- Lean declaration index: ${fileInfo(path.join(data, "lean-index.json.gz"))} (not decompressed)`,
-    `- PDF cache: ${cacheInfo()}${process.env.MATH_TOOLKIT_DISABLE_PDF_CACHE === "1" ? "; disabled" : ""}`,
-    `- PDF excerpt index: ${fileInfo(PDF_INDEX_FILE)}`);
-  try {
-    const index = getPdfIndex();
-    const age = Date.now() - Date.parse(index.generatedAt);
-    lines.push(`- PDF excerpts: version ${index.version}; ${JSON.stringify(index.counts)}; generated ${index.generatedAt}; age ${Number.isFinite(age) ? Math.max(0, Math.floor(age / 86400000)) + " days" : "unknown"}`);
-  } catch { lines.push(`- PDF excerpts unavailable; run \`${PDF_INDEX_BUILD}\` and reload the plugin.`); }
+  let pdf;
+  try { pdf = getPdfIndex(); } catch { /* Report the unavailable index below. */ }
+  lines.push(...indexDiagnostics(roots.math, loaded, pdf),
+    `- PDF cache: ${cacheInfo()}${process.env.MATH_TOOLKIT_DISABLE_PDF_CACHE === "1" ? "; disabled" : ""}`);
   lines.push("", "## Host tools");
   for (const name of ["lake", "lean", "comparator", "landrun", "lean4export", "python", "rg"]) {
     const executable = findExecutable(name) || (name === "python" ? findExecutable("python3") : null);

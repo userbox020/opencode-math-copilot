@@ -2,26 +2,19 @@
 
 ## Plugin installation
 
-There are two supported installs:
+Choose one global method at most. Do not combine the Git package with the guarded installer.
 
-- **Project-local**: copy `index.js`, `.opencode/plugins/math-toolkit.js`, and `.opencode/plugins/math-toolkit/` into a project. OpenCode discovers it.
-- **Global Git spec**: `opencode.cmd plugin add github:userbox020/opencode-math-copilot#v0.4.0` (replace the tag with the current release).
+- **Project-local** (`math-toolkit`): OpenCode discovers `.opencode/plugins/math-toolkit.js` beside the complete `math-toolkit/` directory. `scripts/sync-workspace.mjs` is only for existing local installs with that entry active.
+- **Guarded global** (`math-toolkit-global`, preferred for global use): follow the [source checkout instructions](../RELEASING.md#option-2-guarded-global-install-preferred-for-global-use). Dry-run first and back up the existing managed folder and entry before `--apply`, which replaces them. Add `--install-deps` only if `unpdf` is needed. The skill and `/math` command stay local.
+- **Global Git package** (`math-toolkit`): `opencode.cmd plugin add github:userbox020/opencode-math-copilot#v0.4.0` (replace the tag with the current release).
 
-After changing the install, restart OpenCode or reload the session and check:
+### Duplicate `math-toolkit` IDs or unexpected local tools
 
-```powershell
-opencode.cmd plugin list
-```
+The Git package and a project-local entry can cause `Duplicate plugin ID: math-toolkit`. Disable the Git package if keeping the local install or switching to guarded global.
 
-### Duplicate `math-toolkit` IDs
+The guarded global entry can appear in the plugin list but registers no tools if **any** local `math-toolkit.js`, `math-toolkit.mjs` or `math-toolkit.ts` exists under `.opencode/plugins/` or `.opencode/plugin/`. To prefer global, move only those entries out of discovery in the consuming workspace or append `.disabled`. Never overwrite an existing `.disabled` file or modify the source checkout.
 
-Do not install the same workspace both project-locally and globally. OpenCode reports:
-
-```text
-Duplicate plugin ID: math-toolkit
-```
-
-Keep one installation. If the local entry is not needed, disable or remove `.opencode/plugins/math-toolkit.js` in that workspace.
+Fully restart OpenCode in the consuming workspace. Check `opencode.cmd plugin list` and call the registered `math_status` tool in a new session.
 
 ### `NpmInstallFailedError` or “Plugin failed to load” during update
 
@@ -132,4 +125,4 @@ Never commit or paste npm tokens. Revoke exposed tokens immediately at:
 
 `https://www.npmjs.com/settings/userbox020/tokens`
 
-The package is private and distributed by Git spec/project-local install; no npm publishing is required.
+The package is private; no npm publishing is required.

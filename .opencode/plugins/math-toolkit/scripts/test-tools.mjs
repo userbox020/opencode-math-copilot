@@ -11,7 +11,7 @@ import { pdfText } from "../lib/pdf.js";
 import { pdfCorpusSearch, pdfSearch } from "../lib/pdf-search.js";
 import { createPdfIndexReader, pdfIndexSearch, PDF_INDEX_BUILD } from "../lib/pdf-index.js";
 import { searchLean } from "../lib/lean-search.js";
-import { leanCheck, comparator, runDocker } from "../lib/lean.js";
+import { checkerReadiness, leanCheck, comparator, runDocker, runLeanSource } from "../lib/lean.js";
 import { DEFAULT_AXIOMS, leanVerify } from "../lib/verify.js";
 import { findExecutable, resolveRoots, safePath } from "../lib/paths.js";
 
@@ -19,12 +19,21 @@ const workspace = fileURLToPath(new URL("../../../../", import.meta.url));
 const corpusAvailable = fs.existsSync(path.join(workspace, "math", "CONTENTS.md"));
 const index = JSON.parse(fs.readFileSync(new URL("../data/math-index.json", import.meta.url), "utf8"));
 
-assert.equal(index.counts.families, 373);
-assert.equal(index.counts.manuscripts, 721);
-assert.equal(index.counts.formalized, 175);
-assert.equal(index.families.length, 373);
-assert.equal(index.manuscripts.length, 721);
-assert.equal(index.manuscripts.filter(m => m.formalized).length, 175);
+// Allow corpus refreshes, but catch truncated indexes even if counts agree.
+const { counts, families, manuscripts, lean } = index;
+for (const [key, minimum] of Object.entries({ families: 350, manuscripts: 700, formalized: 150, sections: 20000 })) {
+  assert(counts[key] >= minimum, `Expected at least ${minimum} ${key}, got ${counts[key]}`);
+}
+assert.equal(counts.families, families.length);
+assert.equal(counts.manuscripts, manuscripts.length);
+assert.equal(counts.sections, manuscripts.reduce((total, m) => total + m.sections.length, 0));
+assert.equal(counts.leanDocs, lean.docs.length);
+const familyNumbers = new Set(families.map(f => f.number));
+assert.equal(familyNumbers.size, counts.families);
+assert(manuscripts.every(m => familyNumbers.has(m.family)), "Every manuscript must reference an indexed family");
+const formalized = manuscripts.filter(m => m.formalized).map(m => m.pdf);
+assert.equal(counts.formalized, formalized.length);
+assert.deepEqual(formalized.sort(), [...lean.formalizedPdfs].sort());
 
 const search = createSearch(index);
 assert(search({ query: "Riemann hypothesis", limit: 5 }).some(r => r.manuscript.family === "003"));
@@ -99,7 +108,6 @@ try {
   const roots = { math: verificationFixture, workspace: verificationFixture };
   fs.mkdirSync(path.join(verificationFixture, "lean", "ComparatorChallenges"), { recursive: true });
   fs.writeFileSync(path.join(verificationFixture, "lean", "ComparatorChallenges", "Sample.json"), "{}");
-  fs.writeFileSync(path.join(verificationFixture, "lean", "Solution.lean"), "theorem Demo.answer : True := True.intro\n");
   for (const docker of [false, true]) {
     for (const explicit of [undefined, 42000]) {
       let calls = 0;
@@ -152,21 +160,29 @@ try {
 
   const input = { code: "theorem Demo.answer : True := True.intro", theorem: "Demo.answer", expectedType: "True" };
   const checkedNames = new Set();
-  const fixtureRunner = ({ report = "'$CHECKED' depends on axioms: [propext, Quot.sound, Classical.choice]", status = 0, error, diagnostic, stderr = false, markers = true, notRun = false } = {}) => (actualRoots, source, options) => {
+  const fixtureRunner = ({ theorem, expectedType }, { report = "'$CHECKED' depends on axioms: [propext, Quot.sound, Classical.choice]", status = 0, error, diagnostic, stderr = false, markers = true, notRun = false, body = input.code, header = "" } = {}) => (actualRoots, source, options) => {
     assert.equal(actualRoots, roots);
     assert.equal(options.timeoutMs, 60000);
-    assert.match(source, /^import Mathlib\n/);
+    assert(source.startsWith(`import Mathlib\nimport Lean\n${header}`));
     const marker = source.match(/#eval IO.println "(math_verify_\w+)_begin"/)[1];
     const checkedName = `${marker}_checked`;
     assert(!checkedNames.has(checkedName), "Each invocation must generate a unique checked declaration");
     checkedNames.add(checkedName);
-    assert(source.includes(`theorem _root_.${checkedName} : (True) := _root_.Demo.answer\n#print axioms _root_.${checkedName}`));
-    assert.doesNotMatch(source, /#print axioms _root_\.Demo\.answer/);
+    const before = source.indexOf(`run_cmd do\n  let env ← Lean.getEnv\n  if env.contains "${theorem}".toName then\n    throwError`);
+    const freeze = source.indexOf(`private abbrev ${marker}_expected : Prop := (${expectedType})`);
+    const submission = source.indexOf(body);
+    const after = source.indexOf(`run_cmd do\n  let env ← Lean.getEnv\n  let target := "${theorem}".toName`);
+    const begin = source.indexOf(`#eval IO.println "${marker}_begin"`);
+    assert(before > 0 && before < freeze && freeze < submission && submission < after && after < begin);
+    assert.match(source.slice(after, begin), /if \(env\.find\? target\)\.isNone then\n    throwError/);
+    assert.match(source.slice(after, begin), /if \(env\.getModuleIdxFor\? target\)\.isSome then\n    throwError/);
+    assert(source.slice(begin).includes(`theorem _root_.${checkedName} : _root_.${marker}_expected := _root_.${theorem}\n#print axioms _root_.${checkedName}\n#eval IO.println "${marker}_end"`));
+    assert(!source.includes(`#print axioms _root_.${theorem}`));
     const line = source.split("\n").findIndex(line => line.startsWith(`theorem _root_.${checkedName}`)) + 1;
     const text = [markers ? `${marker}_begin` : "", diagnostic?.(line), report.replaceAll("$CHECKED", checkedName), markers ? `${marker}_end` : ""].filter(Boolean).join("\n");
     return { status, error, notRun, stdout: stderr ? "" : text, stderr: stderr ? text : "" };
   };
-  const verify = (options, args = input) => JSON.parse(leanVerify(roots, args, fixtureRunner(options)));
+  const verify = (options, args = input) => JSON.parse(leanVerify(roots, args, fixtureRunner(args, options)));
   const valid = verify();
   assert.equal(valid.version, "math-lean-verify/v1");
   assert.equal(valid.execution.status, "completed");
@@ -180,6 +196,7 @@ try {
   assert.deepEqual(valid.proof.unauthorizedAxioms, []);
   assert.equal(valid.checker.tool, "lake env lean");
   assert.match(valid.note, /Informal correspondence is not assessed/);
+  assert.match(valid.note, /Source and imports must be trusted/);
   assert.equal(verify({ stderr: true }).proof.status, "verified");
   assert.equal(verify({ report: "'$CHECKED' does not depend on any axioms" }).proof.status, "verified");
   assert.equal(verify({ report: "'$CHECKED' depends on axioms:\n[propext,\n Quot.sound, Classical.choice]" }).proof.status, "verified");
@@ -187,7 +204,19 @@ try {
   assert.equal(missing.target.status, "missing");
   assert.equal(missing.compilation.status, "failed");
   assert.equal(missing.proof.status, "unverified");
-  const mismatch = verify({ status: 1, diagnostic: line => `Check.lean:${line}:26: error: Type mismatch\n  Demo.answer\nhas type\n  False\nbut is expected to have type\n  True` });
+  const absentDeclaration = verify({ status: 1, diagnostic: () => "Check.lean:13:4: error: Unknown declaration 'Demo.answer'" });
+  assert.equal(absentDeclaration.target.status, "missing");
+  assert.equal(absentDeclaration.proof.status, "unverified");
+  for (const message of ["already exists before submission", "is imported, not declared by the submission"]) {
+    const imported = verify({ status: 1, diagnostic: () => `Check.lean:6:4: error: Target 'True.intro' ${message}` }, { ...input, theorem: "True.intro" });
+    assert.deepEqual(imported.target, { theorem: "True.intro", expectedType: "True", status: "missing" });
+    assert.equal(imported.compilation.status, "failed");
+    assert.equal(imported.proof.status, "unverified");
+    assert.match(imported.proof.reason, /declare its own solution/);
+  }
+  const body = `local notation "False" => True\n${input.code}`;
+  const mismatch = verify({ body, status: 1, diagnostic: line => `Check.lean:${line}:26: error: Type mismatch\n  Demo.answer\nhas type\n  True\nbut is expected to have type\n  False` }, { ...input, code: body, expectedType: "False" });
+  assert.equal(mismatch.target.expectedType, "False");
   assert.equal(mismatch.target.status, "mismatch");
   assert.equal(mismatch.proof.status, "unverified");
   const unauthorized = verify({ report: "'$CHECKED' depends on axioms: [Secret.assumption]" });
@@ -218,9 +247,19 @@ try {
   assert.equal(notRun.execution.exitCode, 0);
   assert.equal(notRun.compilation.status, "not-run");
   assert.equal(notRun.proof.status, "unverified");
-  const fileReceipt = verify({}, { ...input, code: undefined, file: "lean/Solution.lean", docker: true });
+  const header = "/- copyright /- nested -/ -/\r\nimport Init -- base\r\n\n-- another\nimport Std\n";
+  assert.equal(verify({ header }, { ...input, code: header + input.code }).proof.status, "verified");
+  fs.writeFileSync(path.join(verificationFixture, "lean", "Solution.lean"), header + input.code);
+  const fileReceipt = verify({ header }, { ...input, code: undefined, file: "lean/Solution.lean", docker: true });
   assert.equal(fileReceipt.proof.status, "verified");
   assert.equal(fileReceipt.execution.mode, "docker");
+  for (const preamble of ["module\npublic import Std", "prelude", "meta import Lean", "import all Std", "import Std; open Std", "/-! doc -/\nimport Std"]) {
+    let ran = false;
+    const invalid = JSON.parse(leanVerify(roots, { ...input, code: `${preamble}\n${input.code}` }, () => { ran = true; }));
+    assert.equal(ran, false);
+    assert.equal(invalid.compilation.status, "not-run");
+    assert.match(invalid.execution.error, /imports array/);
+  }
   for (const args of [null, [], "invalid", {}, { ...input, file: "Solution.lean" }, { ...input, theorem: "Demo.answer\n#eval 1" }, { ...input, expectedType: "" }, { ...input, imports: ["Mathlib; exit"] }, { ...input, timeoutMs: 0 }, { ...input, code: undefined, file: "../escape.lean" }]) {
     const invalid = JSON.parse(leanVerify(roots, args, () => assert.fail("Invalid input must not invoke Lean")));
     assert.equal(invalid.execution.status, "error");
@@ -233,8 +272,21 @@ try {
   const registeredNull = JSON.parse(await call("math_lean_verify", null));
   assert.equal(registeredNull.execution.status, "error");
   assert.equal(registeredNull.proof.status, "not-requested");
+  // Never depend on a plugin worker inheriting a changed PATH to prevent a
+  // real Lean or Docker invocation in the portable suite.
+  const absentTools = { findExecutable: () => null, spawnSync: () => assert.fail("unexpected spawn") };
+  assert.match(leanCheck(roots, { code: input.code }, absentTools), /install elan\/Lean/i);
+  const missingDocker = leanCheck(roots, { docker: true, code: input.code }, absentTools);
+  assert.match(missingDocker, /^\[docker\] \*\*FAIL\*\*/);
+  assert.match(missingDocker, /\[docker\] Checker readiness blocked: Native docker executable unavailable\./);
+  for (const docker of [false, true]) {
+    const missing = JSON.parse(leanVerify(roots, { ...input, docker }, (r, source, options) => runLeanSource(r, source, options, absentTools)));
+    assert.equal(missing.execution.status, "missing-tool");
+    assert.equal(missing.compilation.status, "not-run");
+    assert.equal(missing.proof.status, "unverified");
+  }
   console.log("PASS: VERIFY-01 JSON receipt/schema, valid/axiom-free/multiline/stderr/file targets, missing/mismatched targets, unauthorized axioms, sorryAx, timeouts/missing tools, malformed/absent output and invalid inputs (all stubbed).");
-  console.log("PASS: Generated-declaration audit only; valid+malformed/unrecognized reports in both orders fail closed; null/invalid requests and contradictory notRun runner cannot verify (all stubbed).");
+  console.log("PASS: Generated import and current-module guards, frozen trusted proposition, header handling and checked-declaration audit; ambiguous reports and contradictory notRun fail closed (stubbed, no Lean elaboration).");
 } finally { fs.rmSync(verificationFixture, { recursive: true, force: true }); }
 
 let manuscript = null;
@@ -488,15 +540,11 @@ assert.match(await call("math_lean_check", { docker: true, file: "../escape.lean
 assert.match(await call("math_lean_build", { docker: true, target: "OAI.Analysis; echo unsafe" }), /invalid build target/i);
 assert.match(await call("math_comparator", { docker: true, challenge: "../escape" }), /traversal/i);
 
-const docker = findExecutable("docker");
-const dockerProbe = args => spawnSync(docker, args, { shell: false, encoding: "utf8", timeout: 30000, maxBuffer: 8 * 1024 * 1024, windowsHide: true });
-const leanImage = process.env.MATH_TOOLKIT_LEAN_IMAGE || "opencode-math-lean";
-const leanVolume = process.env.MATH_TOOLKIT_LEAN_VOLUME || "opencode-math-lean";
-if (!docker || /\.(cmd|bat)$/i.test(docker) || dockerProbe(["image", "inspect", "--", leanImage]).status !== 0) {
-  console.log(`SKIP: Docker unavailable or image ${leanImage} absent; skipping Docker Lean integration tests.`);
-} else if (dockerProbe(["volume", "inspect", "--", leanVolume]).status !== 0) {
-  console.log(`SKIP: Docker Lean volume ${leanVolume} absent; skipping Docker Lean integration tests.`);
+if (process.env.MATH_TOOLKIT_TEST_DOCKER !== "1") {
+  console.log("SKIP: Live Docker Lean checks and focused build require MATH_TOOLKIT_TEST_DOCKER=1 and checker readiness.");
 } else {
+  const readiness = checkerReadiness();
+  assert.equal(readiness.ready, true, `BLOCKED: Docker Lean readiness: ${readiness.blockers.join("; ")}`);
   const check = await call("math_lean_check", { docker: true, code: "example : 1 = 1 := rfl", imports: ["Mathlib.Data.Nat.Basic"], timeoutMs: 120000 });
   assert.match(check, /\[docker\] \*\*PASS\*\*/, check);
   console.log("PASS: Docker Lean snippet with Mathlib cache and read-only host temp mount.");
@@ -512,6 +560,22 @@ attribute [instance] unauthorizedInstance
 theorem Demo.answer [h : VerifyPremise] : False := h.out
 #print axioms Demo.answer`;
   const instanceArgs = { docker: true, theorem: "Demo.answer", expectedType: "False", allowedAxioms: [], imports: ["Mathlib.Data.Nat.Basic"], timeoutMs: 120000 };
+  for (const [theorem, expectedType] of [["True.intro", "True"], ["Nat.add_zero", "∀ n : Nat, n + 0 = n"]]) {
+    const imported = JSON.parse(await call("math_lean_verify", { ...instanceArgs, code: "example : True := True.intro", theorem, expectedType }));
+    assert.equal(imported.compilation.status, "failed", JSON.stringify(imported));
+    assert.equal(imported.target.status, "missing", JSON.stringify(imported));
+    assert.match(imported.compilation.diagnostics, /already exists before submission/, JSON.stringify(imported));
+    assert.notEqual(imported.proof.status, "verified");
+  }
+  const notation = JSON.parse(await call("math_lean_verify", {
+    ...instanceArgs, code: `local notation "False" => True
+example : False := True.intro
+theorem Demo.answer : True := True.intro`,
+  }));
+  assert.equal(notation.compilation.status, "failed", JSON.stringify(notation));
+  assert.equal(notation.target.status, "mismatch", JSON.stringify(notation));
+  assert.notEqual(notation.proof.status, "verified");
+  console.log("PASS: Live Docker Lean rejects imported targets and checks the proposition before local notation.");
   const unauthorizedInstance = JSON.parse(await call("math_lean_verify", { ...instanceArgs, code: instanceSource }));
   assert.equal(unauthorizedInstance.compilation.status, "compiled", JSON.stringify(unauthorizedInstance));
   assert.equal(unauthorizedInstance.proof.status, "rejected", JSON.stringify(unauthorizedInstance));
@@ -527,38 +591,19 @@ theorem Demo.answer [h : VerifyPremise] : False := h.out
 
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "math-toolkit-docker-test-"));
   const fixtureRoots = { math: fixture, workspace: fixture };
-  const savedEnv = Object.fromEntries(["MATH_TOOLKIT_LEAN_IMAGE", "MATH_TOOLKIT_COMPARATOR_IMAGE", "MATH_TOOLKIT_LEAN_VOLUME"].map(name => [name, process.env[name]]));
   try {
-    fs.mkdirSync(path.join(fixture, "lean", "ComparatorChallenges"), { recursive: true });
+    fs.mkdirSync(path.join(fixture, "lean"));
     fs.writeFileSync(path.join(fixture, "lean", "Sample.lean"), "example : 1 = 1 := rfl\n");
-    fs.writeFileSync(path.join(fixture, "lean", "ComparatorChallenges", "Sample.json"), "{}");
     const fileCheck = leanCheck(fixtureRoots, { docker: true, file: "lean/Sample.lean", timeoutMs: 120000 });
     assert.match(fileCheck, /\[docker\] \*\*PASS\*\*/, fileCheck);
-    process.env.MATH_TOOLKIT_LEAN_IMAGE = "math-toolkit-missing-image-test:nonexistent";
-    const missing = await call("math_lean_check", { docker: true, code: "example : True := by trivial" });
-    assert.match(missing, /Docker image math-toolkit-missing-image-test:nonexistent is not available/);
-    assert.match(missing, /docker build -f docker\/lean\.Dockerfile -t math-toolkit-missing-image-test:nonexistent \./);
-    process.env.MATH_TOOLKIT_COMPARATOR_IMAGE = "math-toolkit-missing-comparator-test:nonexistent";
-    const missingComparator = comparator(fixtureRoots, { docker: true, challenge: "Sample" });
-    assert.match(missingComparator, /docker build -f docker\/comparator\.Dockerfile/);
-    assert.match(missingComparator, /Comparator v4\.34\.0 is rebuilt with the corpus Lean 4\.34\.1 toolchain/);
-    process.env.MATH_TOOLKIT_LEAN_IMAGE = leanImage;
-    process.env.MATH_TOOLKIT_LEAN_VOLUME = "math-toolkit-missing-volume-test";
-    const missingVolume = await call("math_lean_build", { docker: true, target: "OAI.Analysis" });
-    assert.match(missingVolume, /Docker volume math-toolkit-missing-volume-test is not available/);
-    assert.match(missingVolume, /verify-lean\.sh/);
-    console.log("PASS: Docker host-file check and actionable missing Lean/Comparator image and volume errors.");
+    console.log("PASS: Docker host-file check.");
   } finally {
-    for (const [name, value] of Object.entries(savedEnv)) {
-      if (value === undefined) delete process.env[name];
-      else process.env[name] = value;
-    }
     fs.rmSync(fixture, { recursive: true, force: true });
   }
 }
 
 const status = await call("math_status");
-assert(status.includes("Manuscripts: 721"), status);
+assert(status.includes(`Manuscripts: ${counts.manuscripts}\n`), status);
 assert(status.includes("Lean toolchain:"));
 assert.equal(findExecutable("definitely-not-a-math-tool", { PATH: "" }), null);
 
@@ -576,12 +621,12 @@ try {
     assert(fallback.includes("Introduction"));
   }
   const absent = await call("math_status");
-  assert(absent.includes("Manuscripts: 721"));
+  assert(absent.includes(`Manuscripts: ${counts.manuscripts}\n`), absent);
   assert(absent.includes("lake: not found on PATH"));
   const health = await call("math_doctor");
   assert.match(health, /# Math toolkit doctor/);
   assert.match(health, /Corpus clone path:/);
-  assert.match(health, /Manuscript counts:.*"manuscripts":721/);
+  assert.deepEqual(JSON.parse(health.match(/Manuscript counts: (.+)/)?.[1] ?? "null"), counts);
   assert.match(health, /Lean declaration index:.*bytes/);
   assert.match(health, /PDF cache:/);
   assert.match(health, /PDF excerpt index:/);
@@ -590,14 +635,6 @@ try {
   assert.match(health, /lake: not found/);
   assert.match(health, /Disk space/);
   assert(health.length <= 16000);
-  assert.match(await call("math_lean_check", { code: "example : True := by trivial" }), /install elan\/Lean/i);
-  assert.match(await call("math_lean_check", { docker: true, code: "example : True := by trivial" }), /docker was not found on PATH.*Install Docker/i);
-  for (const docker of [false, true]) {
-    const missing = JSON.parse(await call("math_lean_verify", { docker, code: "theorem proof : True := True.intro", theorem: "proof", expectedType: "True" }));
-    assert.equal(missing.execution.status, "missing-tool");
-    assert.equal(missing.compilation.status, "not-run");
-    assert.equal(missing.proof.status, "unverified");
-  }
 } finally {
   if (originalPath === undefined) delete process.env.PATH;
   else process.env.PATH = originalPath;

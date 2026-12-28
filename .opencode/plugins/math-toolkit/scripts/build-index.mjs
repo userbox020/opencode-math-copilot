@@ -17,6 +17,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { cleanMarkup as clean, parseTexHeading } from "../lib/tex-headings.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pluginRoot = path.resolve(__dirname, "..");
@@ -30,34 +31,6 @@ function parseArgs(argv) {
     else if (argv[i] === "--out" && argv[i + 1]) args.out = path.resolve(argv[++i]);
   }
   return args;
-}
-
-function decodeEntities(value) {
-  return value
-    .replace(/&emsp;/g, " ")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, number) => String.fromCodePoint(parseInt(number, 10)));
-}
-
-/** Strip real HTML tags only; preserve comparison operators such as `1 <= q < 4`. */
-function stripHtml(value) {
-  return value
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<[a-zA-Z/!][^>]*>/g, "");
-}
-
-function clean(value) {
-  return decodeEntities(stripHtml(value))
-    .replace(/\r/g, "")
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
 }
 
 function markdownLinkText(value) {
@@ -234,23 +207,6 @@ function walkTexFiles(absDir, relDir, depth = 0) {
   return files;
 }
 
-function bracedValue(line, openIndex) {
-  let depth = 0;
-  let value = "";
-  for (let i = openIndex; i < line.length; i++) {
-    const char = line[i];
-    if (char === "{") {
-      depth++;
-      if (depth === 1) continue;
-    } else if (char === "}") {
-      depth--;
-      if (depth === 0) return value;
-    }
-    if (depth > 0) value += char;
-  }
-  return value;
-}
-
 function parseSections(mathRoot, dir) {
   const buildDir = path.join(mathRoot, dir, "build");
   const texFiles = walkTexFiles(buildDir, "").sort();
@@ -264,24 +220,8 @@ function parseSections(mathRoot, dir) {
     const text = readText(path.join(mathRoot, relative)) || "";
     const lines = text.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      const match = line.match(/^\s*\\(section|subsection|subsubsection)\*?\s*\{/);
-      if (!match) continue;
-      const openIndex = line.indexOf("{", match.index + match[0].length - 1);
-      const rawTitle = clean(bracedValue(line, openIndex))
-        .replace(/\\texorpdfstring\{([^{}]*)\}\{([^{}]*)\}/g, "$1")
-        .replace(/\\(?:emph|textbf|textit|texttt|mathrm|mathbf|mathit)\{([^{}]*)\}/g, "$1")
-        .replace(/\\[a-zA-Z]+\*?/g, "")
-        .replace(/[{}]/g, "")
-        .replace(/\s+/g, " ")
-        .trim();
-      if (!rawTitle) continue;
-      sections.push({
-        title: rawTitle,
-        level: match[1],
-        file: relative,
-        line: i + 1,
-      });
+      const heading = parseTexHeading(lines[i]);
+      if (heading?.title) sections.push({ ...heading, file: relative, line: i + 1 });
     }
   }
   return { file: `${dir}/build/${main}`, sections };

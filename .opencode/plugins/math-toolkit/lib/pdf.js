@@ -52,10 +52,52 @@ function writeCache(cache, text) {
   finally { if (temporary) { try { fs.unlinkSync(temporary); } catch { /* Already renamed or unavailable. */ } } }
 }
 
+const TRUNCATION = "\n\n[Output truncated; request fewer pages or increase maxChars.]";
+
 function clipOutput(text, limit) {
   if (text.length <= limit) return text;
-  const note = "\n\n[Output truncated; request fewer pages or increase maxChars.]";
-  return text.slice(0, limit - note.length) + note;
+  return text.slice(0, limit - TRUNCATION.length) + TRUNCATION;
+}
+
+function formatPage(header, text, number, quote, maxChars) {
+  const output = `${header}${text || "No extractable text found on this page; it may be scanned or image-only. No OCR was performed."}\n`;
+  if (quote === undefined) return output;
+  const scope = ` in displayed extracted text on physical page ${number} (no OCR; not a proof check).`;
+  // Reserve the longest verdict before clipping. Search only the visible prefix
+  // of the extraction, never the rendered header, fallback or truncation note.
+  const limit = maxChars - `\nQuote: not established${scope}`.length;
+  const visible = output.length <= limit ? text : text.slice(0, Math.max(0, limit - TRUNCATION.length - header.length));
+  const offset = visible.indexOf(quote);
+  const status = offset < 0 ? "not established" : visible.indexOf(quote, offset + 1) >= 0 ? "ambiguous" : "exact match";
+  return `${clipOutput(output, limit)}\nQuote: ${status}${scope}`;
+}
+
+function* readmeDestinations(source) {
+  const opening = /\[[^\[\]\r\n]*\]\([ \t]*/g;
+  const closing = /(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^()\r\n]*\)))?[ \t]*\)/y;
+  while (opening.exec(source)) {
+    const angled = source[opening.lastIndex] === "<";
+    const start = opening.lastIndex + (angled ? 1 : 0);
+    let depth = 0;
+    // Find this link's boundary before checking the extension. Bare filenames
+    // may contain spaces and balanced parentheses; angle brackets quote both.
+    for (let i = start; i < source.length; i++) {
+      const ch = source[i];
+      if (ch === "\r" || ch === "\n" || source.startsWith("](", i)) break;
+      if (angled ? ch === ">" : !depth && (ch === ")" || /[ \t]/.test(ch))) {
+        closing.lastIndex = angled ? i + 1 : i;
+        if (closing.test(source)) {
+          opening.lastIndex = closing.lastIndex;
+          yield source.slice(start, i);
+          break;
+        }
+        if (angled || ch === ")") break;
+        while (/[ \t]/.test(source[i + 1])) i++;
+      }
+      if (ch === "(") depth++;
+      if (ch === ")") depth--;
+    }
+  }
 }
 
 export function resolvePdf(roots, requested) {
@@ -80,10 +122,10 @@ export function resolvePdf(roots, requested) {
     const readme = safePath(roots.math, path.join(directory, "README.md"));
     if (fs.existsSync(readme)) {
       const source = fs.readFileSync(readme, "utf8");
-      const links = source.matchAll(/\[[^\]\r\n]*\]\(\s*<?([^\r\n]*?\.pdf)>?\s*(?:"[^"\r\n]*"\s*)?\)/gi);
-      for (const link of links) {
-        const target = decodeURIComponent(link[1]);
-        if (/^[a-z][a-z\d+.-]*:\/\//i.test(target)) continue;
+      for (const link of readmeDestinations(source)) {
+        let target;
+        try { target = decodeURIComponent(link); } catch { continue; }
+        if (!/\.pdf$/i.test(target) || /^[a-z][a-z\d+.-]*:\/\//i.test(target)) continue;
         // Validate before resolving so a README link cannot hide traversal.
         const linked = safePath(roots.math, safePath(directory, target));
         if (fs.existsSync(linked) && fs.statSync(linked).isFile()) return linked;
@@ -155,8 +197,14 @@ async function loadPdfEngine() {
 }
 
 export async function pdfText(roots, args = {}) {
-  const { path: requested, pages, maxChars = 12000 } = args;
+  const { path: requested, pages, maxChars = 12000, quote } = args;
   if (!Number.isInteger(maxChars) || maxChars < 1000 || maxChars > 50000) return "PDF extraction error: maxChars must be an integer between 1000 and 50000.";
+  if (quote !== undefined) {
+    if (typeof quote !== "string" || !quote.trim() || quote.length > 4000 || [...quote].length > 2000)
+      return "Quote: not established. Provide a nonblank quote of 1 to 2000 characters.";
+    if (typeof pages !== "string" || !/^\d+$/.test(pages.trim()) || !Number.isSafeInteger(Number(pages)) || Number(pages) < 1)
+      return 'Quote: not established. Specify exactly one physical page, e.g. pages: "2".';
+  }
   let pdf;
   let destroyPdf;
   try {
@@ -164,7 +212,7 @@ export async function pdfText(roots, args = {}) {
     const filename = resolvePdf(roots, requested);
     const stat = fs.statSync(filename);
     if (stat.size > MAX_BYTES) throw new Error("PDF exceeds the 80 MB extraction limit. Provide a smaller PDF.");
-    const cache = cacheLocation(filename, stat, pages, maxChars);
+    const cache = quote === undefined ? cacheLocation(filename, stat, pages, maxChars) : null;
     const cached = readCache(cache);
     if (cached !== null) return cached;
     const engine = await loadPdfEngine();
@@ -193,7 +241,7 @@ export async function pdfText(roots, args = {}) {
       } finally {
         page.cleanup();
       }
-      output += `\n## Page ${number}\n\n${text || "No extractable text found on this page; it may be scanned or image-only. No OCR was performed."}\n`;
+      output = formatPage(`${output}\n## Page ${number}\n\n`, text, number, quote, maxChars);
       if (output.length > maxChars) break;
     }
     // Do not persist truncated, capped, failed, or concurrently changed documents.
@@ -209,7 +257,7 @@ export async function pdfText(roots, args = {}) {
     } else if (error?.name === "InvalidPDFException" || /invalid pdf|malformed|bad xref/i.test(message)) {
       message = "PDF is malformed or invalid. Download a valid PDF and try again.";
     }
-    return clipOutput(`PDF extraction error: ${message}`, maxChars);
+    return clipOutput(`PDF extraction error: ${quote === undefined ? "" : "Quote: not established. "}${message}`, maxChars);
   } finally {
     if (destroyPdf) { try { await destroyPdf(); } catch { /* Preserve the extraction error. */ } }
   }

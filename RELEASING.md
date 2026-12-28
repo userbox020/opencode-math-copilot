@@ -17,9 +17,19 @@
 
 The plugin is auto-discovered from `.opencode/plugins/`.
 
-## Option 2: global Git install (no npm registry auth)
+## Option 2: guarded global install (preferred for global use)
 
-This is verified and does not require an npm token or 2FA:
+Use the source checkout for installs and updates. Do not combine this installer with the global Git package.
+
+1. From the repository root, dry-run `node .opencode/plugins/math-toolkit/scripts/install-global.mjs`.
+2. Review the printed paths and back up the existing managed destination and entry, if present. **Apply replaces the entire managed folder** and rewrites the entry.
+3. Run `node .opencode/plugins/math-toolkit/scripts/install-global.mjs --apply`. Add `--install-deps` only if the global config needs `unpdf`.
+4. The `math-toolkit-global` entry skips registration if it finds any local `math-toolkit.js`, `.mjs` or `.ts` entry in `.opencode/plugins/` or `.opencode/plugin/`. To prefer global, move those entries out of discovery or append `.disabled` **only in the consuming workspace**. Never overwrite an existing `.disabled` file or change the source checkout. The `math-workflow` skill and `/math` command stay project-local.
+5. Fully restart OpenCode in the consuming workspace. Check `opencode plugin list`, then call the registered `math_status` tool in a new session.
+
+## Option 3: global Git package (no npm registry auth)
+
+The Git package uses the same `math-toolkit` ID as project-local discovery and can conflict with it. Unlike the guarded installer, it does not defer to local entries.
 
 ```powershell
 opencode plugin add github:userbox020/opencode-math-copilot
@@ -43,7 +53,7 @@ npm registry publishing is intentionally disabled:
 
 Create release tags and GitHub releases from `main` only, after the version bump and dated changelog are committed and merged. Run `npm run check`, `npm test`, and `npm pack --dry-run` before tagging.
 
-Use an annotated `v<package.json version>` tag on the verified `main` commit, then create the GitHub release from that tag with the matching changelog entry. Do not run `npm publish`; distribution remains project-local discovery and the Git-spec install above.
+Use an annotated `v<package.json version>` tag on the verified `main` commit, then create the GitHub release from that tag with the matching changelog entry. Do not run `npm publish`.
 
 ## Update
 
@@ -53,13 +63,11 @@ npm install
 opencode.cmd reload
 ```
 
-For a global Git install, use `opencode plugin update` or reinstall the Git spec.
+For a guarded global install, repeat option 2 after updating the source. For a global Git install, use `opencode plugin update` or reinstall the Git spec. `scripts/sync-workspace.mjs` only refreshes existing local installations with an active `.opencode/plugins/math-toolkit.js` entry.
 
 ## Notes
 
-- The supported installs are project-local discovery and the global Git spec.
 - `opencode plugin add` accepts npm registry or Git package specs, not local tarballs.
-- Keep `opencode plugin add github:userbox020/opencode-math-copilot` as the no-auth global path.
 
 ## Release workflow
 
